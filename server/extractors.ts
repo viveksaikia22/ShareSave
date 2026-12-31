@@ -440,18 +440,268 @@ async function fetchRedditPost(postId: string): Promise<RedditPostData | null> {
   }
 }
 
-async function extractFromReddit(url: string): Promise<ResolvedMedia> {
-  const postIdMatch = url.match(/\/comments\/([a-zA-Z0-9]+)/);
-  const postId = postIdMatch?.[1];
-  if (!postId) {
-    throw new UserInputError('Could not find Reddit post ID', 400);
+function decodeHtmlEntities(input: string): string {
+  return input
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&#(\d+);/g, (_m, dec) => String.fromCharCode(Number(dec)))
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex) => String.fromCharCode(parseInt(hex, 16)));
+}
+
+function extractMetaTag(html: string, key: string): string | null {
+  const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re1 = new RegExp(
+    `<meta[^>]+(?:property|name)=["']${escaped}["'][^>]+content=["']([^"']+)["']`,
+    'i',
+  );
+  const re2 = new RegExp(
+    `<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["']${escaped}["']`,
+    'i',
+  );
+  const match = html.match(re1) || html.match(re2);
+  return match?.[1] ? decodeHtmlEntities(match[1].trim()) : null;
+}
+
+async function probeVRedditStreams(
+  baseUrl: string,
+  preferCmaf: boolean,
+  isGif: boolean,
+  fallbackUrl?: string,
+  fallbackHeight?: number,
+): Promise<{ videos: Array<{ height: number; url: string }>; audioUrl: string | null }> {
+  const prefixes = preferCmaf ? ['CMAF', 'DASH'] : ['DASH', 'CMAF'];
+  const heights = [1080, 720, 480, 360];
+
+  const videoChecks: Array<{ height: number; url: string; priority: number }> = [];
+  let priority = 0;
+  for (const h of heights) {
+    for (const prefix of prefixes) {
+      videoChecks.push({ height: h, url: `${baseUrl}/${prefix}_${h}.mp4`, priority: priority++ });
+    }
   }
 
-  const post = await fetchRedditPost(postId);
-  if (!post) {
-    throw new UserInputError('Could not load Reddit post', 502);
+  const audioCandidates = isGif
+    ? []
+    : [
+        `${baseUrl}/${prefixes[0]}_AUDIO_128.mp4`,
+        `${baseUrl}/${prefixes[0]}_AUDIO_64.mp4`,
+        `${baseUrl}/${prefixes[1]}_AUDIO_128.mp4`,
+        `${baseUrl}/${prefixes[1]}_AUDIO_64.mp4`,
+        `${baseUrl}/DASH_audio.mp4`,
+      ];
+
+  const [videoResults, audioResults] = await Promise.all([
+    Promise.all(videoChecks.map(async (c) => ({ ...c, ok: await headOk(c.url) }))),
+    Promise.all(audioCandidates.map(async (u) => ({ url: u, ok: await headOk(u) }))),
+  ]);
+
+  const byHeight = new Map<number, string>();
+  for (const r of videoResults.sort((a, b) => a.priority - b.priority)) {
+    if (r.ok && !byHeight.has(r.height)) {
+      byHeight.set(r.height, r.url);
+    }
   }
 
+  const videos = Array.from(byHeight.entries())
+    .sort((a, b) => b[0] - a[0])
+    .map(([height, url]) => ({ height, url }));
+
+  if (videos.length === 0 && fallbackUrl) {
+    videos.push({ height: fallbackHeight || 720, url: fallbackUrl });
+  }
+
+  const audioUrl = audioResults.find((a) => a.ok)?.url || null;
+  return { videos, audioUrl };
+}
+
+async function buildRedditResolvedMedia(opts: {
+  title: string;
+  uploader: string | null;
+  thumbnailUrl: string | null;
+  duration: number | null;
+  resolvedPostUrl: string;
+  videos: Array<{ height: number; url: string }>;
+  audioUrl: string | null;
+}): Promise<ResolvedMedia> {
+  const hasFfmpeg = await isFfmpegAvailable();
+  const formats: MediaFormatOption[] = [];
+
+  for (const v of opts.videos.slice(0, 3)) {
+    await assertPublicUrl(v.url);
+    const quality = v.height ? `${v.height}p` : 'HD';
+
+    if (opts.audioUrl && hasFfmpeg) {
+      await assertPublicUrl(opts.audioUrl);
+      formats.push(
+        registerMuxedFormat({
+          id: `reddit_mux_${v.height}`,
+          label: `${quality} MP4 (Video + Audio)`,
+          quality,
+          videoUrl: v.url,
+          audioUrl: opts.audioUrl,
+          title: opts.title,
+        }),
+      );
+    } else if (opts.audioUrl && OPTIONAL_MUX_SERVER.startsWith('https://')) {
+      const filename = buildSafeFilename(opts.title, 'mp4');
+      formats.push({
+        id: `reddit_ext_mux_${v.height}`,
+        label: `${quality} MP4 (Video + Audio)`,
+        quality,
+        ext: 'mp4',
+        hasAudio: true,
+        isAudioOnly: false,
+        isMuxed: true,
+        sizeBytes: null,
+        filename,
+        downloadUrl: `${OPTIONAL_MUX_SERVER}/api/download?url=${encodeURIComponent(v.url)}&audioUrl=${encodeURIComponent(opts.audioUrl)}&filename=${encodeURIComponent(filename)}`,
+        previewable: false,
+      });
+    }
+  }
+
+  const primaryVideo = opts.videos[0];
+  await assertPublicUrl(primaryVideo.url);
+  const primaryQuality = primaryVideo.height ? `${primaryVideo.height}p` : 'HD';
+  const videoOnlyFormat = registerDirectFormat({
+    id: 'reddit_video',
+    label: opts.audioUrl ? `${primaryQuality} MP4 (Video only)` : `${primaryQuality} MP4`,
+    quality: primaryQuality,
+    ext: 'mp4',
+    hasAudio: !opts.audioUrl,
+    isAudioOnly: false,
+    url: primaryVideo.url,
+    title: opts.title,
+  });
+  formats.push(videoOnlyFormat);
+
+  if (opts.audioUrl) {
+    await assertPublicUrl(opts.audioUrl);
+    formats.push(
+      registerDirectFormat({
+        id: 'reddit_audio',
+        label: 'Audio Track (MP4)',
+        quality: 'Audio',
+        ext: 'mp4',
+        hasAudio: true,
+        isAudioOnly: true,
+        url: opts.audioUrl,
+        title: opts.title,
+        suffix: '_audio',
+      }),
+    );
+  }
+
+  return {
+    platform: 'reddit',
+    platformLabel: 'Reddit',
+    title: opts.title,
+    uploader: opts.uploader,
+    thumbnailUrl: opts.thumbnailUrl,
+    duration: opts.duration,
+    resolvedPostUrl: opts.resolvedPostUrl,
+    defaultFormatId: formats[0].id,
+    previewUrl: `${videoOnlyFormat.downloadUrl}&inline=1`,
+    formats,
+    note:
+      opts.audioUrl && hasFfmpeg
+        ? 'Reddit video and audio are merged automatically into a single MP4 on download.'
+        : null,
+  };
+}
+
+async function extractRedditViaVxReddit(url: string): Promise<ResolvedMedia | null> {
+  const parsed = new URL(url);
+  const host = parsed.hostname.toLowerCase();
+  const vxPath =
+    host === 'redd.it'
+      ? `/comments/${parsed.pathname.replace(/^\/+|\/+$/g, '')}`
+      : parsed.pathname;
+
+  if (!vxPath || vxPath === '/') return null;
+
+  const vxUrl = `https://vxreddit.com${vxPath}`;
+  const { response } = await safeFetch(
+    vxUrl,
+    {
+      method: 'GET',
+      headers: {
+        'User-Agent': 'Discordbot/2.0 (+https://discordapp.com)',
+        Accept: 'text/html',
+      },
+    },
+    10_000,
+    5,
+  );
+
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    return null;
+  }
+
+  const html = await response.text();
+  const ogUrl = extractMetaTag(html, 'og:url') || url;
+  const ogTitle = extractMetaTag(html, 'og:title');
+  const ogImage = extractMetaTag(html, 'og:image');
+  const ogVideo =
+    extractMetaTag(html, 'og:video:secure_url') ||
+    extractMetaTag(html, 'og:video') ||
+    extractMetaTag(html, 'twitter:player:stream');
+
+  let vReddBase: string | null = null;
+  let preferCmaf = true;
+  if (ogVideo) {
+    let decoded = ogVideo;
+    try {
+      decoded = decodeURIComponent(ogVideo);
+    } catch {
+      decoded = ogVideo;
+    }
+    const baseMatch = decoded.match(/(https:\/\/v\.redd\.it\/[a-zA-Z0-9_-]+)/);
+    if (baseMatch?.[1]) {
+      vReddBase = baseMatch[1];
+      preferCmaf = !decoded.includes('DASH_');
+    }
+  }
+
+  // If vxreddit gave us a canonical /comments/<id> without a v.redd.it video, try Reddit post JSON
+  if (!vReddBase) {
+    const postId = ogUrl.match(/\/comments\/([a-zA-Z0-9]+)/)?.[1];
+    if (postId) {
+      const post = await fetchRedditPost(postId);
+      if (post) {
+        return await extractRedditFromPostData(post, postId, ogUrl);
+      }
+    }
+    return null;
+  }
+
+  const { videos, audioUrl } = await probeVRedditStreams(vReddBase, preferCmaf, false);
+  if (videos.length === 0) return null;
+
+  const subMatch = parsed.pathname.match(/^\/(r\/[^/]+)/i);
+  const title = (ogTitle || 'reddit_video').trim() || 'reddit_video';
+  const safeThumb = ogImage && /^https?:\/\//i.test(ogImage) ? ogImage : null;
+
+  return buildRedditResolvedMedia({
+    title,
+    uploader: subMatch?.[1] || null,
+    thumbnailUrl: safeThumb,
+    duration: null,
+    resolvedPostUrl: /^https?:\/\//i.test(ogUrl) ? ogUrl : url,
+    videos,
+    audioUrl,
+  });
+}
+
+async function extractRedditFromPostData(
+  post: RedditPostData,
+  postId: string,
+  url: string,
+): Promise<ResolvedMedia> {
   const sourcePost =
     post.secure_media?.reddit_video || post.media?.reddit_video
       ? post
@@ -474,84 +724,19 @@ async function extractFromReddit(url: string): Promise<ResolvedMedia> {
 
   const baseMatch = fallbackUrl.match(/^(https:\/\/v\.redd\.it\/[a-zA-Z0-9_-]+)/);
   const baseUrl = baseMatch?.[1] || null;
+  const preferCmaf = fallbackUrl.includes('CMAF_');
 
-  let audioUrl: string | null = null;
-  if (baseUrl && !video.is_gif) {
-    const prefix = fallbackUrl.includes('CMAF_') ? 'CMAF' : 'DASH';
-    const candidates = [
-      `${baseUrl}/${prefix}_AUDIO_128.mp4`,
-      `${baseUrl}/${prefix}_AUDIO_64.mp4`,
-      `${baseUrl}/DASH_audio.mp4`,
-    ];
-    for (const candidate of candidates) {
-      if (await headOk(candidate)) {
-        audioUrl = candidate;
-        break;
-      }
-    }
-  }
+  const probed = baseUrl
+    ? await probeVRedditStreams(
+        baseUrl,
+        preferCmaf,
+        Boolean(video.is_gif),
+        fallbackUrl,
+        video.height,
+      )
+    : { videos: [{ height: video.height || 720, url: fallbackUrl }], audioUrl: null };
 
   const title = (post.title || `reddit_video_${postId}`).trim() || `reddit_video_${postId}`;
-  const quality = video.height ? `${video.height}p` : 'HD';
-  const hasFfmpeg = await isFfmpegAvailable();
-  const formats: MediaFormatOption[] = [];
-
-  if (audioUrl && hasFfmpeg) {
-    formats.push(
-      registerMuxedFormat({
-        id: 'reddit_muxed',
-        label: `${quality} MP4 (Video + Audio)`,
-        quality,
-        videoUrl: fallbackUrl,
-        audioUrl,
-        title,
-      }),
-    );
-  } else if (audioUrl && OPTIONAL_MUX_SERVER.startsWith('https://')) {
-    const filename = buildSafeFilename(title, 'mp4');
-    formats.push({
-      id: 'reddit_ext_mux',
-      label: `${quality} MP4 (Video + Audio)`,
-      quality,
-      ext: 'mp4',
-      hasAudio: true,
-      isAudioOnly: false,
-      isMuxed: true,
-      sizeBytes: null,
-      filename,
-      downloadUrl: `${OPTIONAL_MUX_SERVER}/api/download?url=${encodeURIComponent(fallbackUrl)}&audioUrl=${encodeURIComponent(audioUrl)}&filename=${encodeURIComponent(filename)}`,
-      previewable: false,
-    });
-  }
-
-  const videoOnlyFormat = registerDirectFormat({
-    id: 'reddit_video',
-    label: audioUrl ? `${quality} MP4 (Video only)` : `${quality} MP4`,
-    quality,
-    ext: 'mp4',
-    hasAudio: !audioUrl,
-    isAudioOnly: false,
-    url: fallbackUrl,
-    title,
-  });
-  formats.push(videoOnlyFormat);
-
-  if (audioUrl) {
-    formats.push(
-      registerDirectFormat({
-        id: 'reddit_audio',
-        label: 'Audio Track (MP4)',
-        quality: 'Audio',
-        ext: 'mp4',
-        hasAudio: true,
-        isAudioOnly: true,
-        url: audioUrl,
-        title,
-        suffix: '_audio',
-      }),
-    );
-  }
-
   const previewImage = sourcePost.preview?.images?.[0]?.source?.url?.replace(/&amp;/g, '&');
   const thumbnailUrl =
     previewImage && previewImage.startsWith('https://')
@@ -560,26 +745,45 @@ async function extractFromReddit(url: string): Promise<ResolvedMedia> {
         ? post.thumbnail
         : null;
 
-  const uploader = [post.subreddit_name_prefixed, post.author ? `u/${post.author}` : null]
-    .filter(Boolean)
-    .join(' · ') || null;
+  const uploader =
+    [post.subreddit_name_prefixed, post.author ? `u/${post.author}` : null]
+      .filter(Boolean)
+      .join(' · ') || null;
 
-  return {
-    platform: 'reddit',
-    platformLabel: 'Reddit',
+  return buildRedditResolvedMedia({
     title,
     uploader,
     thumbnailUrl,
     duration: typeof video.duration === 'number' ? video.duration : null,
     resolvedPostUrl: url,
-    defaultFormatId: formats[0].id,
-    previewUrl: `${videoOnlyFormat.downloadUrl}&inline=1`,
-    formats,
-    note:
-      audioUrl && hasFfmpeg
-        ? 'Reddit video and audio are merged automatically into a single MP4 on download.'
-        : null,
-  };
+    videos: probed.videos,
+    audioUrl: probed.audioUrl,
+  });
+}
+
+async function extractFromReddit(url: string): Promise<ResolvedMedia> {
+  const postIdMatch = url.match(/\/comments\/([a-zA-Z0-9]+)/);
+  const postId = postIdMatch?.[1];
+
+  if (postId) {
+    const post = await fetchRedditPost(postId);
+    if (post) {
+      return await extractRedditFromPostData(post, postId, url);
+    }
+  }
+
+  // Fallback for /s/ mobile share links, redd.it short links, or Reddit 403 on cloud IPs
+  const viaVx = await extractRedditViaVxReddit(url);
+  if (viaVx) {
+    return viaVx;
+  }
+
+  throw new UserInputError(
+    postId
+      ? 'This Reddit post has no native downloadable video or could not be loaded'
+      : 'Could not resolve this Reddit share link to a native video post',
+    404,
+  );
 }
 
 /* ===========================
@@ -1280,7 +1484,13 @@ export async function extractMedia(rawInput: string): Promise<ResolvedMedia> {
     }
   }
 
-  if (host === 'reddit.com' || host.endsWith('.reddit.com')) {
+  if (
+    host === 'reddit.com' ||
+    host.endsWith('.reddit.com') ||
+    host === 'redd.it' ||
+    host === 'vxreddit.com' ||
+    host === 'rxddit.com'
+  ) {
     try {
       return await extractFromReddit(finalUrl);
     } catch (err) {

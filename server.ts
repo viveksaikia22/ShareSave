@@ -1,9 +1,14 @@
-import { spawn } from 'node:child_process';
-import express from 'express';
-import type { Request, Response } from 'express';
+import { execFile, spawn } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import type { ReadableStream as NodeWebReadableStream } from 'node:stream/web';
+import { promisify } from 'node:util';
+import express from 'express';
+import type { Request, Response } from 'express';
 import { extractMedia } from './server/extractors.ts';
 import {
   USER_AGENT,
@@ -13,10 +18,14 @@ import {
   safeFetch,
   sanitizeDownloadFilename,
 } from './server/security.ts';
-import { isFfmpegAvailable } from './server/ytdlp.ts';
+import { getFfmpegPath, isFfmpegAvailable } from './server/ytdlp.ts';
+
+const execFileAsync = promisify(execFile);
 
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = '0.0.0.0';
+const MUX_TMP_ROOT = '/tmp/sharesave-mux';
+const MAX_MUX_TRACK_BYTES = 250 * 1024 * 1024;
 
 function buildFfmpegHeaderArg(headers: Record<string, string>): string | null {
   const entries = Object.entries({ 'User-Agent': USER_AGENT, ...headers });
@@ -24,13 +33,45 @@ function buildFfmpegHeaderArg(headers: Record<string, string>): string | null {
   return entries.map(([k, v]) => `${k}: ${v}\r\n`).join('');
 }
 
+async function downloadTrackToFile(
+  url: string,
+  headers: Record<string, string>,
+  destPath: string,
+): Promise<void> {
+  const { response } = await safeFetch(url, { method: 'GET', headers }, 45_000, 5);
+  if (!response.ok || !response.body) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error(`Upstream track returned HTTP ${response.status}`);
+  }
+
+  const contentLength = Number(response.headers.get('content-length'));
+  if (Number.isFinite(contentLength) && contentLength > MAX_MUX_TRACK_BYTES) {
+    await response.body.cancel().catch(() => {});
+    throw new Error('Video track exceeds maximum supported size');
+  }
+
+  let received = 0;
+  const nodeStream = Readable.fromWeb(
+    response.body as unknown as NodeWebReadableStream<Uint8Array>,
+  );
+  nodeStream.on('data', (chunk: Buffer) => {
+    received += chunk.byteLength;
+    if (received > MAX_MUX_TRACK_BYTES) {
+      nodeStream.destroy(new Error('Video track exceeds maximum supported size'));
+    }
+  });
+
+  await pipeline(nodeStream, fs.createWriteStream(destPath));
+}
+
 function streamFfmpeg(
+  ffmpegBin: string,
   res: Response,
   args: string[],
   filename: string,
   inline: boolean,
 ): void {
-  const child = spawn('ffmpeg', args, {
+  const child = spawn(ffmpegBin, args, {
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
   });
@@ -57,7 +98,7 @@ function streamFfmpeg(
 
   child.on('error', () => {
     if (!started && !res.headersSent) {
-      res.status(502).json({ error: 'Video muxing failed on server' });
+      res.status(502).json({ error: 'Video stream conversion failed on server' });
     } else {
       res.destroy();
     }
@@ -189,49 +230,80 @@ async function startServer(): Promise<void> {
       }
 
       if (job.mode === 'mux') {
+        const ffmpegBin = await getFfmpegPath();
+        if (!ffmpegBin) {
+          res.status(503).json({ error: 'FFmpeg is unavailable for video/audio merging' });
+          return;
+        }
         await assertPublicUrl(job.videoUrl);
         await assertPublicUrl(job.audioUrl);
 
-        const headerArg = buildFfmpegHeaderArg(job.headers);
-        const inputArgs: string[] = [
-          '-hide_banner',
-          '-loglevel',
-          'error',
-          '-protocol_whitelist',
-          'https,http,tls,tcp,crypto',
-        ];
-        if (headerArg) inputArgs.push('-headers', headerArg);
-        inputArgs.push('-i', job.videoUrl);
-        if (headerArg) inputArgs.push('-headers', headerArg);
-        inputArgs.push('-i', job.audioUrl);
+        // Fetch both tracks with Node's safeFetch to temp files, then mux locally with +faststart
+        // (avoids static ffmpeg TLS/DNS issues in gVisor and produces seekable MP4s with Content-Length)
+        const workDir = path.join(MUX_TMP_ROOT, crypto.randomBytes(12).toString('hex'));
+        const videoPath = path.join(workDir, 'video.mp4');
+        const audioPath = path.join(workDir, 'audio.mp4');
+        const outPath = path.join(workDir, 'output.mp4');
 
-        const codecArgs = job.transcodeAudio
-          ? ['-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k']
-          : ['-c', 'copy'];
+        try {
+          await fsp.mkdir(workDir, { recursive: true });
+          await Promise.all([
+            downloadTrackToFile(job.videoUrl, job.headers, videoPath),
+            downloadTrackToFile(job.audioUrl, job.headers, audioPath),
+          ]);
 
-        streamFfmpeg(
-          res,
-          [
-            ...inputArgs,
-            '-map',
-            '0:v:0',
-            '-map',
-            '1:a:0',
-            ...codecArgs,
-            '-shortest',
-            '-movflags',
-            'frag_keyframe+empty_moov',
-            '-f',
-            'mp4',
-            'pipe:1',
-          ],
-          safeFilename,
-          inline,
-        );
+          const codecArgs = job.transcodeAudio
+            ? ['-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k']
+            : ['-c', 'copy'];
+
+          await execFileAsync(
+            ffmpegBin,
+            [
+              '-y',
+              '-hide_banner',
+              '-loglevel',
+              'error',
+              '-i',
+              videoPath,
+              '-i',
+              audioPath,
+              '-map',
+              '0:v:0',
+              '-map',
+              '1:a:0',
+              ...codecArgs,
+              '-shortest',
+              '-movflags',
+              '+faststart',
+              outPath,
+            ],
+            { timeout: 60_000, windowsHide: true },
+          );
+
+          const stat = await fsp.stat(outPath);
+          res.status(200);
+          res.setHeader('Content-Type', 'video/mp4');
+          res.setHeader('Content-Length', String(stat.size));
+          res.setHeader(
+            'Content-Disposition',
+            `${inline ? 'inline' : 'attachment'}; filename="${safeFilename}"`,
+          );
+          res.setHeader('Cache-Control', 'private, no-store');
+
+          const readStream = fs.createReadStream(outPath);
+          await pipeline(readStream, res);
+        } finally {
+          await fsp.rm(workDir, { recursive: true, force: true }).catch(() => {});
+        }
         return;
       }
 
       if (job.mode === 'hls') {
+        const ffmpegBin = await getFfmpegPath();
+        if (!ffmpegBin) {
+          res.status(503).json({ error: 'FFmpeg is unavailable for HLS stream conversion' });
+          return;
+        }
         await assertPublicUrl(job.hlsUrl);
         const headerArg = buildFfmpegHeaderArg(job.headers);
         const args: string[] = [
@@ -255,7 +327,7 @@ async function startServer(): Promise<void> {
           'mp4',
           'pipe:1',
         );
-        streamFfmpeg(res, args, safeFilename, inline);
+        streamFfmpeg(ffmpegBin, res, args, safeFilename, inline);
       }
     } catch {
       if (!res.headersSent) {
