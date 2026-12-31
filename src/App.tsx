@@ -40,7 +40,7 @@ const SUPPORTED_SITES = [
 function ShareSaveLogo({ className = 'w-11 h-11' }: { className?: string }) {
   return (
     <img
-      src="/icon-192.png"
+      src="/app-icon-192.png"
       alt="ShareSave"
       className={`${className} rounded-xl object-cover shadow-md`}
     />
