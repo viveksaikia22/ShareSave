@@ -39,38 +39,11 @@ const SUPPORTED_SITES = [
 
 function ShareSaveLogo({ className = 'w-11 h-11' }: { className?: string }) {
   return (
-    <svg
-      xmlns="http://www.w3.org/2000/svg"
-      viewBox="0 0 512 512"
-      fill="none"
-      className={className}
-      aria-hidden="true"
-    >
-      <rect width="512" height="512" rx="112" fill="#151921" />
-      <rect
-        x="8"
-        y="8"
-        width="496"
-        height="496"
-        rx="104"
-        stroke="#272D3B"
-        strokeWidth="16"
-      />
-      <path
-        d="M256 128V304M180 232L256 310L332 232"
-        stroke="#E84A27"
-        strokeWidth="40"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-      <path
-        d="M140 312V368C140 384 154 398 170 398H342C358 398 372 384 372 368V312"
-        stroke="#F8FAFC"
-        strokeWidth="36"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-    </svg>
+    <img
+      src="/icon-192.png"
+      alt="ShareSave"
+      className={`${className} rounded-xl object-cover shadow-md`}
+    />
   );
 }
 
